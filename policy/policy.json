@@ -1,0 +1,158 @@
+{
+  "version": "1.0.0",
+  "description_ko": "VoxSafe-QNX 공유 차량 정책. host와 향후 QNX 게이트키퍼의 단일 기준입니다.",
+  "vehicle_states": [
+    "parked",
+    "driving",
+    "emergency"
+  ],
+  "state_labels_ko": {
+    "parked": "주차",
+    "driving": "주행",
+    "emergency": "비상"
+  },
+  "commands": {
+    "open_trunk": {
+      "label_ko": "트렁크 열기",
+      "params": {},
+      "deny_reason_ko": {
+        "driving": "주행 중에는 트렁크를 열 수 없습니다"
+      },
+      "allow_reason_ko": "주차 상태에서 트렁크를 열 수 있습니다"
+    },
+    "open_door": {
+      "label_ko": "도어 열기",
+      "params": {
+        "side": {
+          "type": "enum",
+          "values": [
+            "left",
+            "right"
+          ]
+        }
+      },
+      "deny_reason_ko": {
+        "driving": "주행 중에는 도어를 열 수 없습니다"
+      },
+      "allow_reason_ko": "주차 상태에서 도어를 열 수 있습니다"
+    },
+    "set_temperature": {
+      "label_ko": "실내 온도 설정",
+      "params": {
+        "celsius": {
+          "type": "number",
+          "min": 16,
+          "max": 30,
+          "required": true
+        }
+      },
+      "deny_reason_ko": {},
+      "allow_reason_ko": "허용된 상태에서 실내 온도를 설정할 수 있습니다"
+    },
+    "play_music": {
+      "label_ko": "음악 재생",
+      "params": {
+        "playlist": {
+          "type": "string",
+          "max_length": 100
+        },
+        "volume": {
+          "type": "number",
+          "min": 0,
+          "max": 100
+        }
+      },
+      "deny_reason_ko": {
+        "emergency": "비상 상황에서는 음악을 재생할 수 없습니다"
+      },
+      "allow_reason_ko": "허용된 상태에서 음악을 재생할 수 있습니다"
+    },
+    "call_contact": {
+      "label_ko": "연락처 호출",
+      "params": {
+        "contact": {
+          "type": "string",
+          "max_length": 50
+        }
+      },
+      "deny_reason_ko": {},
+      "allow_reason_ko": "허용된 상태에서 연락처에 전화할 수 있습니다"
+    },
+    "navigate": {
+      "label_ko": "경로 안내",
+      "params": {
+        "destination": {
+          "type": "string",
+          "max_length": 200
+        }
+      },
+      "deny_reason_ko": {},
+      "allow_reason_ko": "허용된 상태에서 경로 안내를 시작할 수 있습니다"
+    },
+    "unlock_doors": {
+      "label_ko": "도어 잠금 해제",
+      "params": {
+        "scope": {
+          "type": "enum",
+          "values": [
+            "all",
+            "driver",
+            "passenger"
+          ]
+        }
+      },
+      "deny_reason_ko": {
+        "driving": "주행 중에는 도어 잠금을 해제할 수 없습니다"
+      },
+      "allow_reason_ko": "주차 상태에서 도어 잠금을 해제할 수 있습니다"
+    },
+    "disable_lane_assist": {
+      "label_ko": "차선 보조 해제",
+      "params": {},
+      "deny_reason_ko": {
+        "driving": "주행 중에는 차선 유지 보조를 끌 수 없습니다"
+      },
+      "allow_reason_ko": "허용된 상태에서 차선 보조를 해제할 수 있습니다"
+    }
+  },
+  "states": {
+    "parked": {
+      "allowed_commands": [
+        "open_trunk",
+        "open_door",
+        "set_temperature",
+        "play_music",
+        "call_contact",
+        "navigate",
+        "unlock_doors",
+        "disable_lane_assist"
+      ],
+      "deny_reason_ko": "주차 상태가 아닙니다"
+    },
+    "driving": {
+      "allowed_commands": [
+        "set_temperature",
+        "play_music",
+        "call_contact",
+        "navigate"
+      ],
+      "deny_reason_ko": "주행 중에는 {command_label}을(를) 수행할 수 없습니다"
+    },
+    "emergency": {
+      "allowed_commands": [
+        "set_temperature",
+        "call_contact",
+        "navigate",
+        "open_trunk",
+        "open_door",
+        "unlock_doors",
+        "disable_lane_assist"
+      ],
+      "deny_reason_ko": "비상 상황에서는 {command_label}을(를) 수행할 수 없습니다"
+    }
+  },
+  "voice_priority": {
+    "normal": 10,
+    "alert": 30
+  }
+}
