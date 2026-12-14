@@ -140,3 +140,16 @@ def test_generator_rejects_non_ascii_command_name(tmp_path: Path):
             text=True,
             encoding="utf-8",
         )
+
+
+def test_checked_in_header_is_fresh(tmp_path: Path):
+    header = _run_generator(tmp_path / "policy_table.h")
+    assert header == (ROOT / "qnx" / "policy_table.h").read_text(encoding="ascii")
+
+
+def test_tables_are_terminated_and_guarded(tmp_path: Path):
+    header = _run_generator(tmp_path / "policy_table.h")
+    assert "vs_state_names[VS_STATE_COUNT]" in header
+    assert header.rstrip().endswith("#endif")
+    body = header.split("vs_allowed[VS_STATE_COUNT][VS_CMD_COUNT] = {", 1)[1]
+    assert body.split("\n#endif /* VS_POLICY_NO_TABLES */", 1)[0].rstrip().endswith("};")

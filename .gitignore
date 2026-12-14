@@ -3,3 +3,10 @@ _solar/
 .pytest_tmp*/
 __pycache__/
 .env
+_scratch/
+qnx/vs_cli
+qnx/vs_cli.exe
+qnx/vehicle_gate
+qnx/vx_bridge
+qnx/alert_pulse
+qnx/vs_cli_asan

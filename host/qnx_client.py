@@ -13,7 +13,10 @@ class QnxClientError(RuntimeError):
 def _recv_line(sock: socket.socket) -> str:
     data = bytearray()
     while b"\n" not in data:
-        chunk = sock.recv(1)
+        try:
+            chunk = sock.recv(1)
+        except (ConnectionResetError, ConnectionAbortedError) as exc:
+            raise QnxClientError("QNX bridge connection was reset") from exc
         if chunk == b"":
             # Clean EOF: the peer closed without sending a complete verdict.
             raise QnxClientError("QNX bridge closed before a verdict line was received")

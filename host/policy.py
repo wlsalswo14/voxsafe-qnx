@@ -21,6 +21,7 @@ _PARAM_TYPES = {
     "integer": lambda value: _is_number(value) and float(value).is_integer(),
     "string": lambda value: isinstance(value, str),
     "boolean": lambda value: isinstance(value, bool),
+    "enum": lambda value: isinstance(value, str),
 }
 
 

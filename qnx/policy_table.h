@@ -28,6 +28,14 @@ enum vs_cmd {
     VS_CMD_COUNT
 };
 
+#ifndef VS_POLICY_NO_TABLES
+
+static const char *const vs_state_names[VS_STATE_COUNT] = {
+    "parked",
+    "driving",
+    "emergency"
+};
+
 static const char *const vs_cmd_names[VS_CMD_COUNT] = {
     "open_trunk",
     "open_door",
@@ -43,7 +51,9 @@ static const char *const vs_cmd_names[VS_CMD_COUNT] = {
 static const unsigned char vs_allowed[VS_STATE_COUNT][VS_CMD_COUNT] = {
     { 1, 1, 1, 1, 1, 1, 1, 1 },
     { 0, 0, 1, 1, 1, 1, 0, 0 },
-    { 1, 1, 1, 0, 1, 1, 1, 1 },
-}
+    { 0, 1, 1, 0, 1, 1, 1, 0 },
+};
+
+#endif /* VS_POLICY_NO_TABLES */
 
 #endif

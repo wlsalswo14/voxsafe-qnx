@@ -235,6 +235,12 @@ def generate_header(policy: Mapping[str, Any]) -> str:
             *_enum_lines([*command_enum_names, "VS_CMD_COUNT"]),
             "};",
             "",
+            "#ifndef VS_POLICY_NO_TABLES",
+            "",
+            "static const char *const vs_state_names[VS_STATE_COUNT] = {",
+            *_string_array_lines(vehicle_states),
+            "};",
+            "",
             "static const char *const vs_cmd_names[VS_CMD_COUNT] = {",
             *_string_array_lines(command_names),
             "};",
@@ -250,7 +256,7 @@ def generate_header(policy: Mapping[str, Any]) -> str:
             "1" if command in allowed else "0" for command in command_names
         )
         lines.append(f"    {{ {values} }},")
-    lines.extend(["}", "", "#endif", ""])
+    lines.extend(["};", "", "#endif /* VS_POLICY_NO_TABLES */", "", "#endif", ""])
 
     header = "\n".join(lines)
     if not header.isascii():

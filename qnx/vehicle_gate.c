@@ -1,5 +1,17 @@
+/*
+ * vehicle_gate - VoxSafe safety gate as a QNX 8.0 resource manager.
+ *
+ *   /dev/vehicle/cmd    write/read or devctl(VS_DCMD_DECIDE): command verdicts
+ *   /dev/vehicle/state  write a state (parked|driving|emergency), read counters
+ *   pulse VS_PULSE_CODE_ALERT (priority 30): collision -> emergency state
+ *
+ * Single-threaded dispatch loop: every request is serialized, so the policy
+ * state needs no locks. No heap allocation after start-up.
+ */
 #include <errno.h>
-#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,464 +19,285 @@
 #include <sys/iofunc.h>
 #include <sys/neutrino.h>
 #include <sys/stat.h>
+#include <sys/syspage.h>
 #include <unistd.h>
 
-#include "policy_table.h"
+#include "vs_core.h"
+#include "vs_qnx.h"
 
-#define VS_DEVICE_PATH "/dev/vehicle"
-#define VS_CHANNEL_NAME "voxsafe_gate"
-#define VS_PULSE_ALERT 1
-#define VS_LINE_MAX 128
-#define VS_VERDICT_MAX 192
-
-static dispatch_t *g_dpp;
-static int g_state = VS_PARKED;
-static int g_alert_pending;
+static vs_gate_t g_gate;
 static char g_last_verdict[VS_VERDICT_MAX];
+static struct vs_devctl_msg g_devctl_reply;
 
-/*
- * QNX-specific API: attach the collision pulse to the dispatch so an external
- * sender can preempt a pending vehicle request.
- */
-static int alert_pulse_callback(void *arg, int code, int *id)
+static resmgr_connect_funcs_t g_connect_funcs;
+static resmgr_io_funcs_t g_io_funcs;
+static iofunc_attr_t g_cmd_attr;
+static iofunc_attr_t g_state_attr;
+
+/* QNX: sched_curpriority shows the priority this thread inherited from the sender. */
+static int current_priority(void)
 {
-    (void)arg;
-    (void)id;
+    struct sched_param param;
+    int policy;
 
-    if (code == VS_PULSE_ALERT) {
-        g_alert_pending = 1;
-        slogf(_SLOG_DEFAULT, _SLOG_DEBUG, "voxsafe: collision alert pulse received");
-    }
-    return 0;
-}
-
-static const char *state_name(int state)
-{
-    switch (state) {
-    case VS_PARKED:
-        return "parked";
-    case VS_DRIVING:
-        return "driving";
-    case VS_EMERGENCY:
-        return "emergency";
-    default:
-        return "unknown";
-    }
-}
-
-static int state_from_name(const char *name)
-{
-    if (strcmp(name, "parked") == 0) {
-        return VS_PARKED;
-    }
-    if (strcmp(name, "driving") == 0) {
-        return VS_DRIVING;
-    }
-    if (strcmp(name, "emergency") == 0) {
-        return VS_EMERGENCY;
-    }
-    return -1;
-}
-
-static int command_from_name(const char *name, int *cmd)
-{
-    int index;
-    for (index = 0; index < VS_CMD_COUNT; ++index) {
-        if (strcmp(name, vs_cmd_names[index]) == 0) {
-            *cmd = index;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int parse_int(const char *text, int *value)
-{
-    char *end = NULL;
-    long parsed;
-
-    if (text == NULL || *text == '\0') {
-        return 0;
-    }
-    parsed = strtol(text, &end, 10);
-    if (end == text || *end != '\0') {
-        return 0;
-    }
-    *value = (int)parsed;
-    return 1;
-}
-
-/*
- * Decode one text line. Return 1 for a valid request, 0 for an empty line,
- * and -1 for a malformed request. The request is stack-resident so the hot
- * path performs no allocation.
- */
-static int parse_request(char *line, int *state_changed, int *state, int *is_cmd,
-                        int *cmd, int *celsius, char *arg, size_t arg_size)
-{
-    char *cursor;
-    char *end;
-    char keyword[16];
-    size_t keyword_length;
-
-    if (line == NULL || state_changed == NULL || state == NULL || is_cmd == NULL ||
-        cmd == NULL || celsius == NULL || arg == NULL || arg_size == 0) {
+    if (pthread_getschedparam(pthread_self(), &policy, &param) != EOK) {
         return -1;
     }
+    return param.sched_curpriority;
+}
 
-    *state_changed = 0;
-    *state = g_state;
-    *is_cmd = 0;
-    *cmd = -1;
-    *celsius = 0;
-    arg[0] = '\0';
+static void log_line(const char *source, const char *reply)
+{
+    printf("[gate prio=%2d] %-6s %s", current_priority(), source, reply);
+    (void)fflush(stdout);
+}
 
-    end = line + strlen(line);
-    while (end > line && (end[-1] == '\n' || end[-1] == '\r')) {
-        --end;
-    }
-    *end = '\0';
+/* Run every newline-separated line of one write through the policy core. */
+static void handle_text(int is_state_node, char *text)
+{
+    char *line = text;
+    char reply[VS_VERDICT_MAX];
 
-    cursor = line;
-    while (*cursor == ' ' || *cursor == '\t') {
-        ++cursor;
-    }
-    if (*cursor == '\0') {
-        return 0;
-    }
-
-    keyword_length = 0;
-    while (keyword_length < sizeof(keyword) - 1 &&
-           cursor[keyword_length] != '\0' && cursor[keyword_length] != ' ' &&
-           cursor[keyword_length] != '\t') {
-        ++keyword_length;
-    }
-    keyword[keyword_length] = '\0';
-    if (keyword_length == 0) {
-        return 0;
-    }
-
-    if (strcmp(keyword, "STATE") == 0) {
-        char *value = cursor + keyword_length;
-        int next_state;
-        while (*value == ' ' || *value == '\t') {
-            ++value;
+    while (line != NULL && *line != '\0') {
+        char *next = strchr(line, '\n');
+        if (next != NULL) {
+            *next++ = '\0';
         }
-        if (*value == '\0') {
-            return -1;
-        }
-        next_state = state_from_name(value);
-        if (next_state < 0) {
-            return -1;
-        }
-        *state_changed = 1;
-        *state = next_state;
-        return 1;
-    }
-
-    if (strcmp(keyword, "CMD") == 0) {
-        char *name = cursor + keyword_length;
-        char *arg_start;
-        while (*name == ' ' || *name == '\t') {
-            ++name;
-        }
-        arg_start = name;
-        while (*arg_start != '\0' && *arg_start != ' ' && *arg_start != '\t') {
-            ++arg_start;
-        }
-        if (*arg_start == ' ' || *arg_start == '\t') {
-            *arg_start = '\0';
-            ++arg_start;
-            while (*arg_start == ' ' || *arg_start == '\t') {
-                ++arg_start;
+        if (line[0] != '\0' && line[0] != '\r') {
+            if (is_state_node) {
+                (void)vs_gate_set_state(&g_gate, line, reply, sizeof(reply));
+                log_line("state", reply);
+            } else {
+                (void)vs_gate_command(&g_gate, line, reply, sizeof(reply));
+                log_line("cmd", reply);
             }
+            (void)memcpy(g_last_verdict, reply, sizeof(g_last_verdict));
         }
-        if (strlen(arg_start) >= arg_size) {
-            return -1;
-        }
-        strcpy(arg, arg_start);
-        if (!command_from_name(name, cmd)) {
-            *cmd = -1;
-            return 1;
-        }
-        *is_cmd = 1;
-        if (*cmd == VS_CMD_SET_TEMPERATURE && !parse_int(arg, celsius)) {
-            *celsius = -1;
-        }
-        return 1;
+        line = next;
     }
-
-    if (strcmp(keyword, "ALERT") == 0) {
-        char *kind = cursor + keyword_length;
-        while (*kind == ' ' || *kind == '\t') {
-            ++kind;
-        }
-        if (strcmp(kind, "collision") != 0) {
-            return -1;
-        }
-        *is_cmd = 0;
-        return 1;
-    }
-
-    *cmd = -1;
-    return 1;
 }
 
-static void make_verdict(const char *request, int vehicle_state, char *verdict,
-                         size_t verdict_size)
+/* QNX resmgr read handler: cat /dev/vehicle/cmd prints the last verdict. */
+static int io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
 {
-    int state_changed;
-    int state;
-    int is_cmd;
-    int cmd;
-    int celsius;
-    char arg[64];
-    int parsed;
-
-    parsed = parse_request((char *)request, &state_changed, &state, &is_cmd,
-                          &cmd, &celsius, arg, sizeof(arg));
-    if (parsed <= 0) {
-        snprintf(verdict, verdict_size, "DENY malformed reason=bad_request\n");
-        return;
-    }
-
-    if (!is_cmd) {
-        if (strncmp(request, "ALERT", 5) == 0) {
-            snprintf(verdict, verdict_size, "ALERT collision prio=%d\n", VS_PRIO_ALERT);
-            return;
-        }
-        snprintf(verdict, verdict_size, "STATE %s ok\n", state_name(state));
-        return;
-    }
-
-    if (cmd < 0 || cmd >= VS_CMD_COUNT || vehicle_state < 0 ||
-        vehicle_state >= VS_STATE_COUNT) {
-        snprintf(verdict, verdict_size, "DENY malformed reason=bad_request\n");
-        return;
-    }
-
-    if (!vs_allowed[vehicle_state][cmd]) {
-        snprintf(verdict, verdict_size, "DENY %s %s not_allowed\n",
-                 vs_cmd_names[cmd], state_name(vehicle_state));
-        return;
-    }
-
-    if (cmd == VS_CMD_SET_TEMPERATURE) {
-        if (celsius < VS_TEMP_MIN || celsius > VS_TEMP_MAX) {
-            snprintf(verdict, verdict_size,
-                     "DENY set_temperature %s temp_out_of_range\n",
-                     state_name(vehicle_state));
-            return;
-        }
-    }
-
-    snprintf(verdict, verdict_size, "ALLOW %s %s ok\n",
-             vs_cmd_names[cmd], state_name(vehicle_state));
-}
-
-static int gate_open(resmgr_call_t *ctp, iofunc_ocb_t *ocb)
-{
-    (void)ctp;
-    (void)ocb;
-    return EOK;
-}
-
-static int gate_close(resmgr_call_t *ctp, iofunc_ocb_t *ocb)
-{
-    (void)ctp;
-    (void)ocb;
-    return EOK;
-}
-
-static int gate_unblock(resmgr_call_t *ctp, iofunc_ocb_t *ocb)
-{
-    (void)ctp;
-    (void)ocb;
-    return EOK;
-}
-
-/*
- * QNX-specific API: handle a read from /dev/vehicle and return the pending
- * alert (if any) or the most recent decision line.
- */
-static int gate_read(resmgr_call_t *ctp, iofunc_ocb_t *ocb, void *reserved,
-                    int *xfer)
-{
-    char verdict[VS_VERDICT_MAX];
+    char status[VS_VERDICT_MAX];
+    const char *source;
     size_t length;
-    (void)ocb;
-    (void)reserved;
+    size_t nbytes = 0;
+    int rc;
 
-    if (g_alert_pending) {
-        snprintf(verdict, sizeof(verdict), "ALERT collision prio=%d\n", VS_PRIO_ALERT);
-        g_alert_pending = 0;
+    /* QNX: iofunc_read_verify checks the open mode and permissions for us. */
+    rc = iofunc_read_verify(ctp, msg, ocb, NULL);
+    if (rc != EOK) {
+        return rc;
+    }
+    if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE) {
+        return ENOSYS;
+    }
+
+    if (ocb->attr == &g_state_attr) {
+        vs_gate_status(&g_gate, status, sizeof(status));
+        source = status;
     } else {
-        snprintf(verdict, sizeof(verdict), "%s", g_last_verdict);
+        source = g_last_verdict;
     }
-
-    length = strlen(verdict);
-    if ((size_t)*xfer < length) {
-        length = (size_t)*xfer;
-    }
-    if (length > 0) {
-        if (MsgWrite(ctp->rpid, verdict, length) != (ssize_t)length) {
-            ctp->status = EIO;
-            return -1;
+    length = strlen(source);
+    if (ocb->offset < (off_t)length) {
+        nbytes = length - (size_t)ocb->offset;
+        if (nbytes > _IO_READ_GET_NBYTES(msg)) {
+            nbytes = _IO_READ_GET_NBYTES(msg);
         }
     }
-    ctp->status = EOK;
-    *xfer = (int)length;
-    return 0;
+
+    /* QNX: reply directly because the buffer lives on this stack frame. */
+    if (MsgReply(ctp->rcvid, (long)nbytes, source + (nbytes > 0 ? ocb->offset : 0), nbytes) == -1) {
+        perror("vehicle_gate: MsgReply(read)");
+        return _RESMGR_NOREPLY;
+    }
+    ocb->offset += (off_t)nbytes;
+    if (nbytes > 0) {
+        ocb->attr->flags |= IOFUNC_ATTR_ATIME;
+    }
+    return _RESMGR_NOREPLY;
 }
 
-/*
- * QNX-specific API: handle a write from the host, parse one text line, apply
- * the policy, remember the verdict, and log it with slogf.
- */
-static int gate_write(resmgr_call_t *ctp, iofunc_ocb_t *ocb, void *reserved,
-                     int *xfer)
+/* QNX resmgr write handler: echo "CMD open_trunk" > /dev/vehicle/cmd */
+static int io_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb)
 {
-    char request[VS_LINE_MAX];
-    ssize_t received;
-    char verdict[VS_VERDICT_MAX];
-    int state_changed;
-    int state;
-    int is_cmd;
-    int cmd;
-    int celsius;
-    char arg[64];
-    size_t length;
-    (void)ocb;
-    (void)reserved;
+    char text[VS_LINE_MAX * 2];
+    size_t nbytes;
+    size_t take;
+    ssize_t got;
+    int rc;
 
-    received = MsgReceive(ctp->rpid, request, sizeof(request), NULL);
-    if (received == -1) {
-        ctp->status = errno;
-        return -1;
+    /* QNX: iofunc_write_verify rejects handles that were not opened for writing. */
+    rc = iofunc_write_verify(ctp, msg, ocb, NULL);
+    if (rc != EOK) {
+        return rc;
     }
-    if (received == 0) {
-        ctp->status = EOK;
-        *xfer = 0;
-        return 0;
+    if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE) {
+        return ENOSYS;
     }
 
-    request[received] = '\0';
-    make_verdict(request, g_state, verdict, sizeof(verdict));
-    length = strlen(verdict);
-    if (length >= sizeof(g_last_verdict)) {
-        length = sizeof(g_last_verdict) - 1;
+    nbytes = _IO_WRITE_GET_NBYTES(msg);
+    take = nbytes < sizeof(text) - 1 ? nbytes : sizeof(text) - 1;
+    /* QNX: resmgr_msgget copies the payload that follows the io_write header. */
+    got = resmgr_msgget(ctp, text, take, sizeof(msg->i));
+    if (got == -1) {
+        return errno;
     }
-    memcpy(g_last_verdict, verdict, length + 1);
+    text[got] = '\0';
 
-    if (parse_request(request, &state_changed, &state, &is_cmd, &cmd,
-                      &celsius, arg, sizeof(arg)) == 1 && state_changed) {
-        g_state = state;
+    handle_text(ocb->attr == &g_state_attr, text);
+    ocb->offset = 0; /* a read on the same handle now returns the new verdict */
+
+    _IO_SET_WRITE_NBYTES(ctp, nbytes);
+    if (nbytes > 0) {
+        ocb->attr->flags |= IOFUNC_ATTR_MTIME | IOFUNC_ATTR_CTIME;
     }
-
-    slogf(_SLOG_DEFAULT, _SLOG_DEBUG, "voxsafe: request=[%s] verdict=[%s]",
-          request, verdict);
-
-    (void)ctp;
-    *xfer = (int)length;
-    ctp->status = EOK;
-    return 0;
+    return _RESMGR_NPARTS(0);
 }
 
-static int gate_control(resmgr_call_t *ctp, iofunc_ocb_t *ocb, unsigned int cmd,
-                       void *reserved)
+/* QNX resmgr devctl handler: one synchronous MsgSend carries request and verdict. */
+static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
 {
-    (void)ocb;
-    (void)reserved;
-    if (cmd == _IO_CTRL) {
-        return EOK;
+    char line[VS_LINE_MAX];
+    size_t take;
+    ssize_t got;
+    int allow;
+    int rc;
+
+    /* QNX: let the library answer the standard DCMD_ALL_* commands first. */
+    rc = iofunc_devctl_default(ctp, msg, ocb);
+    if (rc != (int)_RESMGR_DEFAULT) {
+        return rc;
     }
-    return ENOSYS;
+    if (msg->i.dcmd != VS_DCMD_DECIDE) {
+        return ENOSYS;
+    }
+    if (ocb->attr != &g_cmd_attr) {
+        return EPERM;
+    }
+
+    take = msg->i.nbytes < sizeof(line) - 1 ? msg->i.nbytes : sizeof(line) - 1;
+    /* QNX: copy the request out before the reply overwrites the shared buffer. */
+    got = resmgr_msgget(ctp, line, take, sizeof(msg->i));
+    if (got == -1) {
+        return errno;
+    }
+    line[got] = '\0';
+
+    (void)memset(&g_devctl_reply, 0, sizeof(g_devctl_reply));
+    allow = vs_gate_command(&g_gate, line, g_devctl_reply.text, sizeof(g_devctl_reply.text));
+    log_line("devctl", g_devctl_reply.text);
+    (void)memcpy(g_last_verdict, g_devctl_reply.text, sizeof(g_last_verdict));
+
+    (void)memset(&msg->o, 0, sizeof(msg->o));
+    msg->o.ret_val = allow;
+    msg->o.nbytes = sizeof(g_devctl_reply);
+    /* QNX: reply with two parts, the devctl header and the static verdict buffer. */
+    SETIOV(&ctp->iov[0], &msg->o, sizeof(msg->o));
+    SETIOV(&ctp->iov[1], &g_devctl_reply, sizeof(g_devctl_reply));
+    return _RESMGR_NPARTS(2);
+}
+
+/* QNX pulse handler: the collision pulse preempts queued commands at priority 30. */
+static int alert_pulse_handler(message_context_t *ctp, int code, unsigned flags, void *handle)
+{
+    char reply[VS_VERDICT_MAX];
+    uint32_t sent;
+    uint32_t delta;
+    uint64_t cycles_per_sec;
+    unsigned long latency_us = 0;
+
+    (void)code;
+    (void)flags;
+    (void)handle;
+
+    /* QNX: ClockCycles() is the free-running cycle counter; the pulse carries the
+     * sender's low 32 bits, so unsigned subtraction handles wrap-around. */
+    sent = (uint32_t)ctp->msg->pulse.value.sival_int;
+    delta = (uint32_t)ClockCycles() - sent;
+    /* QNX: the system page publishes the cycle counter frequency. */
+    cycles_per_sec = SYSPAGE_ENTRY(qtime)->cycles_per_sec;
+    if (cycles_per_sec > 0) {
+        latency_us = (unsigned long)(((uint64_t)delta * 1000000ULL) / cycles_per_sec);
+    }
+
+    vs_gate_alert(&g_gate, latency_us, reply, sizeof(reply));
+    log_line("pulse", reply);
+    (void)memcpy(g_last_verdict, reply, sizeof(g_last_verdict));
+    return 0;
 }
 
 int main(void)
 {
-    iofunc_attr_t attr;
-    iofunc_func_t func_table;
+    dispatch_t *dpp;
     dispatch_context_t *ctp;
-    int chid;
+    resmgr_attr_t resmgr_attr;
 
-    /* QNX-specific API: create the dispatch object used by the manager loop. */
-    g_dpp = dispatch_create();
-    if (g_dpp == NULL) {
-        slogf(_SLOG_ERROR, _SLOG_ERROR, "voxsafe: dispatch_create failed");
-        return 1;
+    vs_gate_init(&g_gate);
+    (void)snprintf(g_last_verdict, sizeof(g_last_verdict), "READY state=%s\n",
+                   vs_state_name(g_gate.state));
+
+    /* QNX: dispatch_create makes the channel that receives messages and pulses. */
+    dpp = dispatch_create();
+    if (dpp == NULL) {
+        perror("vehicle_gate: dispatch_create");
+        return EXIT_FAILURE;
     }
 
-    /* QNX-specific API: initialize default POSIX resource-manager callbacks. */
-    iofunc_func_init(&func_table, gate_open, gate_close, gate_unblock,
-                     gate_read, gate_write, gate_control);
+    (void)memset(&resmgr_attr, 0, sizeof(resmgr_attr));
+    resmgr_attr.nparts_max = 2;
+    resmgr_attr.msg_max_size = 2048;
 
-    /* QNX-specific API: initialize the attribute for /dev/vehicle. */
-    iofunc_attr_init(&attr, S_IFIFO, -1, NULL);
+    /* QNX: start from the default POSIX handlers, then override read/write/devctl. */
+    iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &g_connect_funcs, _RESMGR_IO_NFUNCS, &g_io_funcs);
+    g_io_funcs.read = io_read;
+    g_io_funcs.write = io_write;
+    g_io_funcs.devctl = io_devctl;
 
-    /*
-     * QNX-specific API: attach the resource manager at /dev/vehicle with the
-     * parsed protocol callbacks.
-     */
-    if (resmgr_attach(g_dpp, &attr, VS_DEVICE_PATH, _FTYPE_ANY, 0,
-                      &func_table, NULL) == -1) {
-        slogf(_SLOG_ERROR, _SLOG_ERROR, "voxsafe: resmgr_attach failed: %s",
-              strerror(errno));
-        dispatch_context_free(ctp);
-        dispatch_destroy(g_dpp);
-        return 1;
+    /* QNX: the attribute's mode is enforced by iofunc_open_default on every open(). */
+    iofunc_attr_init(&g_cmd_attr, S_IFCHR | 0666, NULL, NULL);
+    iofunc_attr_init(&g_state_attr, S_IFCHR | 0600, NULL, NULL);
+
+    /* QNX: resmgr_attach registers a pathname with the process manager. */
+    if (resmgr_attach(dpp, &resmgr_attr, VS_PATH_CMD, _FTYPE_ANY, 0, &g_connect_funcs,
+                      &g_io_funcs, &g_cmd_attr) == -1) {
+        perror("vehicle_gate: resmgr_attach " VS_PATH_CMD);
+        return EXIT_FAILURE;
+    }
+    if (resmgr_attach(dpp, &resmgr_attr, VS_PATH_STATE, _FTYPE_ANY, 0, &g_connect_funcs,
+                      &g_io_funcs, &g_state_attr) == -1) {
+        perror("vehicle_gate: resmgr_attach " VS_PATH_STATE);
+        return EXIT_FAILURE;
     }
 
-    /*
-     * QNX-specific API: attach the collision pulse to the dispatch so the
-     * alert preempts normal vehicle commands.
-     */
-    if (pulse_attach(g_dpp, VS_PULSE_ALERT, PADTYPE_OTHER,
-                     alert_pulse_callback, NULL) == -1) {
-        slogf(_SLOG_ERROR, _SLOG_ERROR, "voxsafe: pulse_attach failed: %s",
-              strerror(errno));
-        dispatch_context_free(ctp);
-        dispatch_destroy(g_dpp);
-        return 1;
+    /* QNX: route our pulse code on the same channel to alert_pulse_handler. */
+    if (pulse_attach(dpp, 0, VS_PULSE_CODE_ALERT, alert_pulse_handler, NULL) == -1) {
+        perror("vehicle_gate: pulse_attach");
+        return EXIT_FAILURE;
     }
 
-    /*
-     * QNX-specific API: publish a named channel so alert_pulse.c can find the
-     * gate without knowing its numeric channel ID.
-     */
-    chid = name_attach(NULL, VS_CHANNEL_NAME, 0, 0, 0);
-    if (chid == -1) {
-        slogf(_SLOG_ERROR, _SLOG_ERROR, "voxsafe: name_attach failed: %s",
-              strerror(errno));
-        dispatch_context_free(ctp);
-        dispatch_destroy(g_dpp);
-        return 1;
-    }
-    (void)chid;
-
-    /* QNX-specific API: allocate a dispatch context for each incoming request. */
-    ctp = dispatch_context_alloc(g_dpp);
+    /* QNX: one context holds the receive buffer for the single dispatch thread. */
+    ctp = dispatch_context_alloc(dpp);
     if (ctp == NULL) {
-        slogf(_SLOG_ERROR, _SLOG_ERROR, "voxsafe: dispatch_context_alloc failed");
-        name_unlink(VS_CHANNEL_NAME);
-        dispatch_destroy(g_dpp);
-        return 1;
+        perror("vehicle_gate: dispatch_context_alloc");
+        return EXIT_FAILURE;
     }
 
-    /* QNX-specific API: block until a request or pulse arrives. */
+    printf("vehicle_gate: ready on %s and %s (state=%s)\n", VS_PATH_CMD, VS_PATH_STATE,
+           vs_state_name(g_gate.state));
+    (void)fflush(stdout);
+
     for (;;) {
+        /* QNX: dispatch_block waits in MsgReceive for a message or pulse. */
         ctp = dispatch_block(ctp);
         if (ctp == NULL) {
-            break;
+            perror("vehicle_gate: dispatch_block");
+            return EXIT_FAILURE;
         }
-        /* QNX-specific API: dispatch the prepared message or pulse. */
-        if (dispatch_handler(ctp) == -1) {
-            break;
-        }
+        /* QNX: dispatch_handler calls the matching resmgr or pulse handler. */
+        (void)dispatch_handler(ctp);
     }
-
-    dispatch_context_free(ctp);
-    name_unlink(VS_CHANNEL_NAME);
-    dispatch_destroy(g_dpp);
-    return 0;
 }

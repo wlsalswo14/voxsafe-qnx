@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  core-and-host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test deps
+        run: python -m pip install pytest openai
+
+      - name: Policy header is generated from policy.json
+        run: |
+          python tools/gen_policy_header.py policy/policy.json /tmp/policy_table.h
+          diff -u qnx/policy_table.h /tmp/policy_table.h
+
+      - name: Build the portable C gate core (gcc -std=c99 -Werror -pedantic)
+        run: make -C qnx host-test
+
+      - name: Build the core with clang and sanitizers
+        run: |
+          clang -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
+            -o qnx/vs_cli_asan qnx/vs_cli.c qnx/vs_core.c
+          VS_CLI=qnx/vs_cli_asan python -m pytest -q tests/test_c_core.py
+
+      - name: Static analysis (cppcheck)
+        run: |
+          sudo apt-get install -y cppcheck >/dev/null
+          cppcheck --enable=warning,portability,performance --error-exitcode=1 \
+            --suppress=missingIncludeSystem --inline-suppr qnx/vs_core.c qnx/vs_cli.c
+
+      - name: Tests (C core vs Python policy, host, header)
+        run: python -m pytest -q

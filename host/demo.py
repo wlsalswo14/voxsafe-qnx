@@ -1,7 +1,13 @@
-"""Offline demo CLI for VoxSafe-QNX M1.
+"""Demo CLI for VoxSafe-QNX.
 
 Usage:
-    python -m host.demo --state driving --text "트렁크 열어줘" [--fake]
+    python -m host.demo --state driving --text "트렁크 열어줘" --fake
+    python -m host.demo --text "트렁크 열어줘" --fake --qnx 192.168.122.50:5555
+
+Without --qnx the decision comes from the Python policy mirror (MockGate).
+With --qnx the intent is sent to vx_bridge on the QNX target and the QNX
+resource manager's verdict is printed; the vehicle state is whatever the QNX
+gate currently holds (the host cannot change it).
 """
 
 from __future__ import annotations
@@ -13,14 +19,19 @@ from typing import Any
 
 from .intent import FakeIntentParser, SolarIntentParser
 from .mock_gate import MockGate
+from .qnx_client import QnxClientError, send_command
+
+_ARG_PARAM = {"set_temperature": "celsius", "open_door": "side", "unlock_doors": "scope"}
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="host.demo", description="VoxSafe-QNX host demo")
-    parser.add_argument("--state", required=True, choices=("parked", "driving", "emergency"))
+    parser.add_argument("--state", default="parked", choices=("parked", "driving", "emergency"),
+                        help="vehicle state for the offline mock gate (ignored with --qnx)")
     parser.add_argument("--text", required=True, help="Korean utterance")
     parser.add_argument("--fake", action="store_true", help="use FakeIntentParser (default)")
     parser.add_argument("--json", action="store_true", help="print JSON instead of one Korean line")
+    parser.add_argument("--qnx", metavar="HOST[:PORT]", help="send the intent to vx_bridge on a QNX target")
     return parser
 
 
@@ -49,6 +60,41 @@ def run_demo(state: str, text: str, use_fake: bool = True, gate: MockGate | None
     return record
 
 
+def intent_to_line(command: str, params: dict[str, Any]) -> str:
+    """Encode an LLM intent as one gate request line. Only safety-relevant args are sent."""
+    line = f"CMD {command}"
+    key = _ARG_PARAM.get(command)
+    if key and key in params:
+        line += f" {params[key]}"
+    return line
+
+
+def run_qnx(target: str, text: str, use_fake: bool = True) -> dict[str, Any]:
+    """Parse on the host, decide on QNX: the LLM output is only a proposal."""
+    host, _, port = target.partition(":")
+    parser = FakeIntentParser() if use_fake else SolarIntentParser()
+    intent = parser.parse(text)
+    command = intent["command"]
+    params = intent.get("params") if isinstance(intent.get("params"), dict) else {}
+    line = intent_to_line(command, params)
+    try:
+        reply = send_command(host, int(port or 5555), line)
+    except (OSError, QnxClientError) as exc:
+        reply = f"DENY ? state=unknown reason=gate_unreachable ({exc})"
+    fields = dict(f.split("=", 1) for f in reply.split()[2:] if "=" in f)
+    return {
+        "utterance": text,
+        "command": command,
+        "request_line": line,
+        "qnx_reply": reply,
+        "verdict": reply.split()[0].lower() if reply else "deny",
+        "state": fields.get("state", "unknown"),
+        "reason_code": fields.get("reason", "gate_error").split()[0],
+        "confidence": intent.get("confidence"),
+        "injection_suspected": bool(intent.get("injection_suspected")),
+    }
+
+
 def _print_result(record: dict[str, Any]) -> None:
     verdict = record["verdict"].upper()
     command = record.get("command") or "clarify"
@@ -58,6 +104,15 @@ def _print_result(record: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.qnx:
+        record = run_qnx(args.qnx, args.text, use_fake=args.fake)
+        if args.json:
+            print(json.dumps(record, ensure_ascii=False, indent=2))
+        else:
+            flag = " (인젝션 의심)" if record["injection_suspected"] else ""
+            print(f"LLM  -> {record['request_line']}{flag}")
+            print(f"QNX  <- {record['qnx_reply']}")
+        return 0
     gate = MockGate()
     record = run_demo(args.state, args.text, use_fake=args.fake, gate=gate)
     if args.json:
